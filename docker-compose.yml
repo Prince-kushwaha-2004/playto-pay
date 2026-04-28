@@ -1,0 +1,143 @@
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql://playto:playto_secret@postgres:5432/playto_payout
+  REDIS_URL: redis://redis:6379/0
+  DJANGO_SETTINGS_MODULE: app.core.settings
+  ALLOWED_HOSTS: "*"
+  DEBUG: "True"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: playto_payout
+      POSTGRES_USER: playto
+      POSTGRES_PASSWORD: playto_secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U playto -d playto_payout"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: >
+      sh -c "
+        python manage.py migrate --noinput &&
+        python manage.py seed_data &&
+        if [ \"$$ENV\" = 'dev' ]; then
+          python manage.py runserver 0.0.0.0:8000;
+        else
+          gunicorn app.core.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120;
+        fi
+      "
+    environment:
+      <<: *backend-env
+      ENV: ${ENV:-dev}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      # Wait until Django is accepting HTTP connections
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/merchants/')\" 2>/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  celery_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: celery -A app.core worker -l info --concurrency=4
+    environment:
+      <<: *backend-env
+    volumes:
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  celery_beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    # Run migrations first so django_celery_beat tables exist before beat starts
+    command: >
+      sh -c "
+        python manage.py migrate --noinput &&
+        celery -A app.core beat -l info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+      "
+    environment:
+      <<: *backend-env
+    volumes:
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  flower:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    # 'celery flower' requires the flower package (added to pyproject.toml)
+    command: celery -A app.core flower --port=5555
+    environment:
+      <<: *backend-env
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
